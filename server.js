@@ -1,6 +1,6 @@
 import express from 'express';
 import cors from 'cors';
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 
 const app = express();
@@ -15,16 +15,13 @@ let connectionStatus = 'disconnected';
 
 async function connectToWhatsApp() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
-    const { version } = await fetchLatestBaileysVersion();
     
     sock = makeWASocket({
-        version,
-        auth: {
-            creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, () => {})
-        },
-        generateHighQualityLinkPreview: true,
-        markOnlineOnConnect: true
+        printQRInTerminal: false,
+        auth: state,
+        logger: {
+            level: 'silent'
+        }
     });
 
     sock.ev.on('connection.update', (update) => {
@@ -32,13 +29,8 @@ async function connectToWhatsApp() {
         
         if (qr) {
             qrCode = qr;
-            console.log('📱 NUEVO QR CODE GENERADO');
+            console.log('📱 NUEVO QR CODE GENERADO - Escanea con WhatsApp');
             connectionStatus = 'qr_required';
-            
-            // Generar URL del QR para mostrar en frontend
-            QRCode.toDataURL(qr).then(url => {
-                console.log('🔗 QR Code URL generada para frontend');
-            });
         }
 
         if (connection === 'open') {
@@ -49,7 +41,7 @@ async function connectToWhatsApp() {
 
         if (connection === 'close') {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            console.log(`❌ Conexión cerrada, reconectando...`);
+            console.log('❌ Conexión cerrada, reconectando...');
             connectionStatus = 'disconnected';
             
             if (shouldReconnect) {
@@ -61,27 +53,27 @@ async function connectToWhatsApp() {
     sock.ev.on('creds.update', saveCreds);
 }
 
-// NUEVO ENDPOINT PARA OBTENER QR
 app.get('/qr', async (req, res) => {
     if (qrCode && connectionStatus === 'qr_required') {
         try {
-            const qrUrl = await QRCode.toDataURL(qrCode);
+            const qrImage = await QRCode.toDataURL(qrCode);
             res.json({
                 success: true,
-                qrCode: qrUrl,
-                status: 'qr_required'
+                qrCode: qrImage,
+                status: 'qr_required',
+                message: 'Escanea este QR con WhatsApp'
             });
         } catch (error) {
             res.status(500).json({
                 success: false,
-                error: 'Error generating QR code'
+                error: 'Error generando QR code'
             });
         }
     } else {
         res.json({
             success: false,
             status: connectionStatus,
-            message: 'No QR code available'
+            message: 'No hay QR disponible'
         });
     }
 });
@@ -95,10 +87,55 @@ app.get('/status', (req, res) => {
     });
 });
 
-// ... (resto de endpoints igual)
+app.post('/send', async (req, res) => {
+    try {
+        const { phone, message } = req.body;
+        
+        if (!phone || !message) {
+            return res.status(400).json({
+                success: false,
+                error: 'Se requieren teléfono y mensaje'
+            });
+        }
+
+        if (connectionStatus !== 'connected') {
+            return res.status(503).json({
+                success: false,
+                error: 'WhatsApp no conectado',
+                status: connectionStatus
+            });
+        }
+
+        const formattedPhone = phone.replace(/[^\d]/g, '') + '@s.whatsapp.net';
+        await sock.sendMessage(formattedPhone, { text: message });
+        
+        res.json({
+            success: true,
+            message: 'Mensaje enviado exitosamente',
+            to: phone
+        });
+        
+    } catch (error) {
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
+    }
+});
+
+app.get('/health', (req, res) => {
+    res.json({
+        status: 'healthy',
+        service: 'whatsapp-worker',
+        connectionStatus: connectionStatus,
+        timestamp: new Date().toISOString()
+    });
+});
 
 app.listen(PORT, async () => {
-    console.log(`🚀 WhatsApp Worker on port ${PORT}`);
+    console.log(`🚀 WhatsApp Worker ejecutándose en puerto ${PORT}`);
     console.log(`📱 QR disponible en: GET /qr`);
+    console.log(`📊 Estado en: GET /status`);
+    
     await connectToWhatsApp();
 });
